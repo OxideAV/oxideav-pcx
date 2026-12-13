@@ -10,7 +10,7 @@
 //! Why one packet per page (instead of one packet per scanline or a
 //! single multi-page packet):
 //!
-//! * The crate's [`crate::decoder::PcxDecoder`] takes a whole PCX file
+//! * The crate's `crate::decoder::PcxDecoder` takes a whole PCX file
 //!   in `send_packet` and produces one [`Frame`](oxideav_core::Frame) in
 //!   `receive_frame`. Page-granular packets line up with that exactly.
 //! * It lets each page carry its own pts (the page index) so a pipeline

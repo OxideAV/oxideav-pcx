@@ -1,7 +1,7 @@
 //! PCX encode. Every file is RLE-compressed (the only encoding byte the
 //! spec defines); the header version defaults to 5.
 //!
-//! [`encode_image`] (the contract's `encode`) writes a [`PcxImage`] in
+//! `encode_image` (the contract's `encode`) writes a [`PcxImage`] in
 //! one on-disk geometry ([`PcxLayout`]): the geometry the options
 //! force, else the one the image was decoded from, else the natural
 //! geometry for its layout and palette ([`PcxLayout::natural_for`]).
@@ -9,7 +9,7 @@
 //! holds and keeps the fewest bytes. The per-geometry writers below
 //! (`write_*`) take the payload in the geometry's own terms (bits,
 //! 2-/4-/8-bit indices, grey bytes, packed RGB) plus the header
-//! annotations ([`HeaderMeta`]); the pre-contract `encode_pcx_*`
+//! annotations (`HeaderMeta`); the pre-contract `encode_pcx_*`
 //! writers are thin wrappers over them with the historical 72 × 72 DPI
 //! default, so their output is byte-identical to earlier releases.
 //!
