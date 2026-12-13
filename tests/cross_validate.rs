@@ -263,17 +263,16 @@ fn magick_re_decodes_our_4bpp_to_ppm_with_correct_pixels() {
     let ppm_path = tmp("4bpp_to_ppm.ppm");
     let status = Command::new("magick")
         .arg(&pcx_path)
+        // The indices are 4-bit but the palette entries are 8-bit.
+        // Keep the palette precision regardless of Magick's rounding mode.
+        .args(["-depth", "8"])
         .arg(ppm_path.to_str().unwrap())
         .status()
         .expect("magick convert");
     assert!(status.success(), "magick convert failed");
     let ppm = std::fs::read(&ppm_path).unwrap();
     // PPM header is `P6` + 3 whitespace-separated tokens (width, height,
-    // maxval) + exactly one whitespace byte + raw pixel bytes. Magick
-    // writes maxval = 15 for a 4 bpp source even though the palette
-    // entries we wrote are full 8-bit values, so we have to read maxval
-    // and undo the per-channel `(value * maxval + 127) / 255` rescale
-    // when comparing against the palette.
+    // maxval) + exactly one whitespace byte + raw pixel bytes.
     assert!(ppm.starts_with(b"P6"), "not a binary PPM");
     let mut cursor = 2usize;
     let mut tokens: Vec<&[u8]> = Vec::with_capacity(3);
@@ -292,20 +291,16 @@ fn magick_re_decodes_our_4bpp_to_ppm_with_correct_pixels() {
         }
         tokens.push(&ppm[start..cursor]);
     }
-    let maxval: u32 = std::str::from_utf8(tokens[2]).unwrap().parse().unwrap();
+    assert_eq!(tokens, [b"4".as_slice(), b"1", b"255"]);
     assert!(cursor < ppm.len() && ppm[cursor].is_ascii_whitespace());
     let body_start = cursor + 1;
     let pixels = &ppm[body_start..body_start + 12];
-    // Round-trip rescale our reference palette through `maxval` so the
-    // comparison matches Magick's quantisation.
-    let q = |v: u8| -> u8 { ((v as u32 * maxval + 127) / 255) as u8 };
     for (i, &idx) in indices.iter().enumerate() {
         let off = idx as usize * 3;
-        let want = [q(palette[off]), q(palette[off + 1]), q(palette[off + 2])];
         assert_eq!(
             &pixels[i * 3..i * 3 + 3],
-            &want,
-            "magick-decoded pixel {i} (palette idx {idx}); maxval = {maxval}"
+            &palette[off..off + 3],
+            "magick-decoded pixel {i} (palette idx {idx})"
         );
     }
     let _ = std::fs::remove_file(&pcx_path);
