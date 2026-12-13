@@ -179,9 +179,9 @@ fn grayscale_flag_surfaces_synthetic_ramp() {
     let view = parse_pcx_indexed_8bpp(&pcx).expect("parse_pcx_indexed_8bpp");
     assert_eq!(view.indices, pixels);
     assert_eq!(view.palette_source, PcxPaletteSource::GrayscaleFlag);
-    for i in 0..256 {
+    for (i, &color) in view.palette[..256].iter().enumerate() {
         let v = i as u8;
-        assert_eq!(view.palette[i], [v, v, v]);
+        assert_eq!(color, [v, v, v]);
     }
 }
 
@@ -195,9 +195,9 @@ fn no_palette_surfaces_fallback_source() {
     let view = parse_pcx_indexed_8bpp(&pcx).expect("parse_pcx_indexed_8bpp");
     assert_eq!(view.indices, indices);
     assert_eq!(view.palette_source, PcxPaletteSource::GrayscaleFallback);
-    for i in 0..256 {
+    for (i, &color) in view.palette[..256].iter().enumerate() {
         let v = i as u8;
-        assert_eq!(view.palette[i], [v, v, v]);
+        assert_eq!(color, [v, v, v]);
     }
 }
 
