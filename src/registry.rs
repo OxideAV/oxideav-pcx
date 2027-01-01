@@ -335,7 +335,7 @@ pub fn make_encoder(params: &CodecParameters) -> oxideav_core::Result<Box<dyn En
         codec_id: CodecId::new(crate::CODEC_ID_STR),
         out_params,
         opts: EncodeOptions::default().with_drop_alpha(true),
-        pending: None,
+        pending: std::collections::VecDeque::new(),
         eof: false,
     }))
 }
@@ -344,7 +344,7 @@ struct PcxEncoder {
     codec_id: CodecId,
     out_params: CodecParameters,
     opts: EncodeOptions,
-    pending: Option<Vec<u8>>,
+    pending: std::collections::VecDeque<Packet>,
     eof: bool,
 }
 
@@ -402,6 +402,9 @@ impl Encoder for PcxEncoder {
         &self.out_params
     }
     fn send_frame(&mut self, frame: &Frame) -> oxideav_core::Result<()> {
+        if self.eof {
+            return Err(oxideav_core::Error::Eof);
+        }
         let vf = match frame {
             Frame::Video(v) => v,
             _ => {
@@ -411,23 +414,19 @@ impl Encoder for PcxEncoder {
             }
         };
         let image = frame_to_image(vf, &self.out_params)?;
-        self.pending = Some(crate::encoder::encode_image(&image, &self.opts)?);
+        let bytes = crate::encoder::encode_image(&image, &self.opts)?;
+        let mut packet = Packet::new(0, TimeBase::new(1, 1), bytes).with_keyframe(true);
+        packet.pts = vf.pts;
+        packet.dts = vf.pts;
+        packet.duration = Some(1);
+        self.pending.push_back(packet);
         Ok(())
     }
     fn receive_packet(&mut self) -> oxideav_core::Result<Packet> {
-        match self.pending.take() {
-            Some(bytes) => {
-                let mut pkt = Packet::new(0, TimeBase::new(1, 1), bytes);
-                pkt.flags.keyframe = true;
-                Ok(pkt)
-            }
-            None => {
-                if self.eof {
-                    Err(oxideav_core::Error::Eof)
-                } else {
-                    Err(oxideav_core::Error::NeedMore)
-                }
-            }
+        match self.pending.pop_front() {
+            Some(packet) => Ok(packet),
+            None if self.eof => Err(oxideav_core::Error::Eof),
+            None => Err(oxideav_core::Error::NeedMore),
         }
     }
     fn flush(&mut self) -> oxideav_core::Result<()> {

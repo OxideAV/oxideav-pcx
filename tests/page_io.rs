@@ -273,3 +273,46 @@ fn reject_unusable_inputs_and_streams() {
     bytes[4..8].copy_from_slice(&8u32.to_le_bytes());
     assert!(parse_offset_table(&bytes).is_err());
 }
+
+#[test]
+fn queued_encoder_pages_keep_data_and_timestamps_through_flush() {
+    let mut params = CodecParameters::video(CodecId::new("pcx"));
+    params.width = Some(4);
+    params.height = Some(2);
+    params.pixel_format = Some(PixelFormat::Rgb24);
+    let mut decoder = oxideav_pcx::make_decoder(&params).unwrap();
+    let mut encoder = oxideav_pcx::make_encoder(&params).unwrap();
+    assert!(matches!(encoder.receive_packet(), Err(Error::NeedMore)));
+    let make_page = |v| {
+        let pixels: Vec<_> = [v, 5, 12].repeat(8);
+        encode_rgb8(4, 2, &pixels, &Default::default()).unwrap()
+    };
+    for value in [7, 23, 90] {
+        let mut packet = Packet::new(0, TimeBase::new(1, 1), make_page(value));
+        packet.pts = Some(i64::from(value));
+        decoder.send_packet(&packet).unwrap();
+        encoder
+            .send_frame(&decoder.receive_frame().unwrap())
+            .unwrap();
+    }
+    encoder.flush().unwrap();
+    for value in [7, 23, 90] {
+        let packet = encoder.receive_packet().unwrap();
+        assert_eq!(packet.pts, Some(i64::from(value)));
+        assert_eq!(packet.dts, packet.pts);
+        assert_eq!(packet.duration, Some(1));
+        assert!(packet.flags.keyframe);
+        assert_eq!(
+            oxideav_pcx::decode(&packet.data).unwrap().to_rgb8(),
+            [value, 5, 12].repeat(8)
+        );
+    }
+    assert!(matches!(encoder.receive_packet(), Err(Error::Eof)));
+    decoder
+        .send_packet(&Packet::new(0, TimeBase::new(1, 1), rgb()))
+        .unwrap();
+    assert!(matches!(
+        encoder.send_frame(&decoder.receive_frame().unwrap()),
+        Err(Error::Eof)
+    ));
+}
