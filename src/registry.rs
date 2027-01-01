@@ -230,14 +230,26 @@ impl TryFrom<(&VideoFrame, &CodecParameters)> for PcxImage {
 pub fn make_decoder(_params: &CodecParameters) -> oxideav_core::Result<Box<dyn Decoder>> {
     Ok(Box::new(PcxDecoder {
         codec_id: CodecId::new(crate::CODEC_ID_STR),
-        pending: None,
+        pending: std::collections::VecDeque::new(),
+        output: None,
+        generation: 0,
         eof: false,
     }))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct PageFormat {
+    width: u32,
+    height: u32,
+    pixels: PixelFormat,
+    color: ColorSignal,
+}
+
 struct PcxDecoder {
     codec_id: CodecId,
-    pending: Option<VideoFrame>,
+    pending: std::collections::VecDeque<(PageFormat, VideoFrame)>,
+    output: Option<PageFormat>,
+    generation: u64,
     eof: bool,
 }
 
@@ -246,24 +258,57 @@ impl Decoder for PcxDecoder {
         &self.codec_id
     }
     fn send_packet(&mut self, packet: &Packet) -> oxideav_core::Result<()> {
+        if self.eof {
+            return Err(oxideav_core::Error::Eof);
+        }
         let image = crate::decode(&packet.data)?;
-        self.pending = Some(image_into_video_frame(image, packet.pts));
+        let shape = PageFormat {
+            width: image.width,
+            height: image.height,
+            pixels: image.format.into(),
+            color: to_color_signal(&image.color),
+        };
+        self.pending
+            .push_back((shape, image_into_video_frame(image, packet.pts)));
         Ok(())
     }
     fn receive_frame(&mut self) -> oxideav_core::Result<Frame> {
-        match self.pending.take() {
-            Some(f) => Ok(Frame::Video(f)),
-            None => {
-                if self.eof {
-                    Err(oxideav_core::Error::Eof)
-                } else {
-                    Err(oxideav_core::Error::NeedMore)
+        match self.pending.pop_front() {
+            Some((shape, frame)) => {
+                // DCX pages are independent. Publish a new shape only
+                // when its frame reaches the caller, even after a seek.
+                if self.output != Some(shape) {
+                    self.output = Some(shape);
+                    self.generation = self.generation.wrapping_add(1);
                 }
+                Ok(Frame::Video(frame))
             }
+            None if self.eof => Err(oxideav_core::Error::Eof),
+            None => Err(oxideav_core::Error::NeedMore),
         }
+    }
+    fn output_params_generation(&self) -> u64 {
+        self.generation
+    }
+    fn output_pixel_format(&self) -> Option<PixelFormat> {
+        self.output.map(|s| s.pixels)
+    }
+    fn output_params(&self) -> Option<CodecParameters> {
+        let s = self.output?;
+        let mut params = CodecParameters::video(self.codec_id.clone());
+        params.width = Some(s.width);
+        params.height = Some(s.height);
+        params.pixel_format = Some(s.pixels);
+        params.color_signal = s.color;
+        Some(params)
     }
     fn flush(&mut self) -> oxideav_core::Result<()> {
         self.eof = true;
+        Ok(())
+    }
+    fn reset(&mut self) -> oxideav_core::Result<()> {
+        self.pending.clear();
+        self.eof = false;
         Ok(())
     }
 }

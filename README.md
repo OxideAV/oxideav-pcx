@@ -237,6 +237,11 @@ is `None` on a caller-built image). `encode_dcx` is the byte-level
 depth alias that wraps already-encoded PCX streams. The
 framework side registers it as its own container, so a DCX demuxes as
 one video stream with one packet per page.
+Use `seek_to(0, page)` with a zero-based page number. The demuxer reads
+page bodies on demand when the source supports seeking to the end.
+Pages can differ in size and pixel format. The decoder reports changes
+when it returns each frame. The muxer writes pages directly on seekable
+outputs and buffers them until finalization on forward-only outputs.
 
 ### Format notes (interop behaviour worth knowing)
 

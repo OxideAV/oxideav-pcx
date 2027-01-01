@@ -1,37 +1,12 @@
-//! DCX multi-page PCX container, wired into [`ContainerRegistry`].
-//!
-//! Each DCX file is a Microsoft FAX-style bundle of standalone PCX
-//! pages (see [`crate::dcx`] for the bare bytestream API). The
-//! [`Demuxer`] here emits one [`Packet`] per page where the packet
-//! body is the full, standalone PCX 5.0 byte stream for that page —
-//! the same payload the in-crate PCX decoder already consumes
-//! one-PCX-file-per-packet through [`crate::container`].
-//!
-//! Why one packet per page (instead of one packet per scanline or a
-//! single multi-page packet):
-//!
-//! * The crate's `crate::decoder::PcxDecoder` takes a whole PCX file
-//!   in `send_packet` and produces one [`Frame`](oxideav_core::Frame) in
-//!   `receive_frame`. Page-granular packets line up with that exactly.
-//! * It lets each page carry its own pts (the page index) so a pipeline
-//!   that wants to render multi-page documents page-by-page can do so
-//!   trivially.
-//!
-//! The packet `stream_index` is always `0`; DCX bundles are a single
-//! logical video-image stream regardless of page count.
+//! Multipage DCX. The page index is both the presentation timestamp
+//! and the seek position. Each packet is a standalone PCX file.
 
-use std::io::{Read, SeekFrom, Write};
-
+use crate::dcx::{DCX_MAGIC, DCX_MAX_PAGES};
 use oxideav_core::{
-    CodecId, CodecParameters, CodecResolver, Error, MediaType, Packet, PixelFormat, Result,
-    StreamInfo, TimeBase,
+    CodecResolver, ContainerRegistry, Demuxer, Error, MAX_PROBE_SCORE, Muxer, Packet, ProbeData,
+    ProbeScore, ReadSeek, Result, SharedBytes, SharedPacket, StreamInfo, WriteSeek,
 };
-use oxideav_core::{
-    ContainerRegistry, Demuxer, MAX_PROBE_SCORE, Muxer, ProbeData, ProbeScore, ReadSeek, WriteSeek,
-};
-
-use crate::dcx::{DCX_MAGIC, DCX_MAX_PAGES, parse_offset_table};
-use crate::types::read_header;
+use std::io::{SeekFrom, Write};
 
 /// Register the DCX container demuxer + muxer + extension + probe.
 ///
@@ -65,115 +40,54 @@ fn probe(data: &ProbeData) -> ProbeScore {
 
 /// Open a DCX file as a multi-page packet stream.
 pub fn open_demuxer(
-    mut input: Box<dyn ReadSeek>,
+    input: Box<dyn ReadSeek>,
     _codecs: &dyn CodecResolver,
 ) -> Result<Box<dyn Demuxer>> {
-    input.seek(SeekFrom::Start(0))?;
-    let mut buf = Vec::new();
-    input.read_to_end(&mut buf)?;
-    // Walk the offset table once so we can size the page list and pull
-    // out the first-page header for the StreamInfo box.
-    let offsets =
-        parse_offset_table(&buf).map_err(|e| Error::invalid(format!("DCX demuxer: {e}")))?;
-    if offsets.is_empty() {
-        return Err(Error::invalid("DCX demuxer: no pages in bundle"));
-    }
-    // Pre-slice each page into an owned `Vec<u8>` so packet emission is
-    // trivial and the demuxer holds no references back into the parent
-    // buffer. End of a page is start of the next, or EOF for the last.
-    let mut pages: Vec<Vec<u8>> = Vec::with_capacity(offsets.len());
-    for (i, &start) in offsets.iter().enumerate() {
-        let end = offsets.get(i + 1).copied().unwrap_or(buf.len());
-        if end < start || end > buf.len() {
-            return Err(Error::invalid(format!(
-                "DCX demuxer: page {i} range [{start}..{end}] out of bounds (file len {})",
-                buf.len()
-            )));
-        }
-        pages.push(buf[start..end].to_vec());
-    }
-    // Use the first page's PCX header to populate StreamInfo (width,
-    // height). DCX doesn't constrain pages to share dimensions, but the
-    // stream surface only carries one set of CodecParameters and the
-    // pipeline can re-read per-frame dims at decode time.
-    let first = crate::info(&pages[0])
-        .map_err(|e| Error::invalid(format!("DCX demuxer: first page: {e}")))?;
-    let mut params = CodecParameters::video(CodecId::new(crate::CODEC_ID_STR));
-    params.width = Some(first.width);
-    params.height = Some(first.height);
-    params.pixel_format = Some(PixelFormat::from(first.format));
-    let stream = StreamInfo {
-        index: 0,
-        params,
-        time_base: TimeBase::new(1, 1),
-        start_time: Some(0),
-        duration: Some(pages.len() as i64),
-    };
-    Ok(Box::new(DcxDemuxer {
-        streams: vec![stream],
-        pages,
-        cursor: 0,
-    }))
+    crate::container::open_pages(input, "dcx")
 }
 
-struct DcxDemuxer {
-    streams: Vec<StreamInfo>,
-    /// One standalone PCX byte stream per page.
-    pages: Vec<Vec<u8>>,
-    /// Next page index to emit.
-    cursor: usize,
-}
-
-impl Demuxer for DcxDemuxer {
-    fn format_name(&self) -> &str {
-        "dcx"
-    }
-    fn streams(&self) -> &[StreamInfo] {
-        &self.streams
-    }
-    fn next_packet(&mut self) -> Result<Packet> {
-        if self.cursor >= self.pages.len() {
-            return Err(Error::Eof);
-        }
-        // Move the page bytes out so the demuxer doesn't double-buffer.
-        let bytes = std::mem::take(&mut self.pages[self.cursor]);
-        let pts = self.cursor as i64;
-        self.cursor += 1;
-        let mut pkt = Packet::new(0, TimeBase::new(1, 1), bytes);
-        pkt.pts = Some(pts);
-        pkt.dts = Some(pts);
-        pkt.flags.keyframe = true;
-        Ok(pkt)
-    }
-}
-
-/// Open a DCX writer for a single video stream.
-///
-/// Each subsequent [`Packet`] passed to `write_packet` is treated as a
-/// fully-formed standalone PCX 5.0 byte stream (the same shape the PCX
-/// muxer accepts) and stored as a DCX page. Up to [`DCX_MAX_PAGES`] are
-/// permitted; further packets return [`Error::Unsupported`].
+/// Open a DCX writer. Seekable outputs receive page data immediately.
+/// Forward-only outputs retain pages until the compact index is known.
 pub fn open_muxer(output: Box<dyn WriteSeek>, streams: &[StreamInfo]) -> Result<Box<dyn Muxer>> {
-    if streams.len() != 1 {
-        return Err(Error::invalid(
-            "DCX muxer: expected exactly one video stream",
-        ));
-    }
-    if streams[0].params.media_type != MediaType::Video {
-        return Err(Error::invalid("DCX muxer: stream must be video"));
-    }
     Ok(Box::new(DcxMuxer {
         output,
-        pages: Vec::new(),
+        index: crate::container::page_stream(streams)?,
+        offsets: Vec::new(),
+        pending: None,
+        position: 0,
     }))
 }
+
+const TABLE_SIZE: usize = 4 * (DCX_MAX_PAGES + 2);
 
 struct DcxMuxer {
     output: Box<dyn WriteSeek>,
-    /// Pages buffered in memory until `write_trailer` finalises the
-    /// container. DCX prefixes the file with a fixed-size offset table
-    /// so we must know all page sizes before we can write the header.
-    pages: Vec<Vec<u8>>,
+    index: u32,
+    offsets: Vec<u32>,
+    pending: Option<Vec<SharedBytes>>,
+    position: u64,
+}
+
+impl DcxMuxer {
+    fn write_page(&mut self, index: u32, data: &[u8], shared: Option<&SharedBytes>) -> Result<()> {
+        if self.offsets.len() >= DCX_MAX_PAGES {
+            return Err(Error::unsupported("DCX: page limit exceeded"));
+        }
+        if index != self.index {
+            return Err(Error::invalid("DCX: wrong stream"));
+        }
+        crate::header(data)?;
+        let offset = u32::try_from(self.position)
+            .map_err(|_| Error::invalid("DCX: page offset exceeds 4 GiB"))?;
+        if let Some(pages) = &mut self.pending {
+            pages.push(shared.cloned().unwrap_or_else(|| data.to_vec().into()));
+        } else {
+            self.output.write_all(data)?;
+        }
+        self.position += data.len() as u64;
+        self.offsets.push(offset);
+        Ok(())
+    }
 }
 
 impl Muxer for DcxMuxer {
@@ -181,50 +95,46 @@ impl Muxer for DcxMuxer {
         "dcx"
     }
     fn write_header(&mut self) -> Result<()> {
-        // No-op: the magic + offset table are written in
-        // `write_trailer` once page sizes are known.
+        if self.output.seek(SeekFrom::Start(0)).is_ok() {
+            self.output.write_all(&[0; TABLE_SIZE])?;
+            self.position = TABLE_SIZE as u64;
+        } else {
+            self.pending = Some(Vec::new());
+        }
         Ok(())
     }
-    fn write_packet(&mut self, packet: &Packet) -> Result<()> {
-        if self.pages.len() >= DCX_MAX_PAGES {
-            return Err(Error::unsupported(format!(
-                "DCX muxer: page cap {DCX_MAX_PAGES} reached"
-            )));
-        }
-        // The packet body must already be a valid PCX 5.0 file. Sanity-
-        // check the header so a bad upstream packet doesn't pollute the
-        // bundle; the demuxer side rejects bad pages too.
-        if read_header(&packet.data).is_none() {
-            return Err(Error::invalid(
-                "DCX muxer: packet body too short for a PCX header",
-            ));
-        }
-        self.pages.push(packet.data.clone());
-        Ok(())
+    fn write_packet(&mut self, p: &Packet) -> Result<()> {
+        self.write_page(p.stream_index, &p.data, None)
+    }
+    fn write_shared_packet(&mut self, p: SharedPacket) -> Result<()> {
+        self.write_page(p.stream_index, p.data.as_slice(), Some(&p.data))
     }
     fn write_trailer(&mut self) -> Result<()> {
-        if self.pages.is_empty() {
-            return Err(Error::invalid("DCX muxer: no pages written"));
+        if self.offsets.is_empty() {
+            return Err(Error::invalid("DCX: no pages written"));
         }
-        // Compute the header size: 4-byte magic + (n+1) u32 offsets
-        // (one per page plus a trailing zero sentinel). Then emit the
-        // magic, the offset table, and finally the page bodies. Layout
-        // is identical to what [`crate::dcx::encode_dcx`] produces so
-        // the existing parser round-trips.
-        let header_bytes = 4 + (self.pages.len() + 1) * 4;
+        let base = if self.pending.is_some() {
+            (4 * (self.offsets.len() + 2)) as u32
+        } else {
+            self.output.seek(SeekFrom::Start(0))?;
+            0
+        };
         self.output.write_all(&DCX_MAGIC.to_le_bytes())?;
-        let mut cursor = header_bytes;
-        for page in &self.pages {
-            let off: u32 = cursor
-                .try_into()
-                .map_err(|_| Error::invalid("DCX muxer: page offset exceeds u32 (file > 4 GiB)"))?;
-            self.output.write_all(&off.to_le_bytes())?;
-            cursor += page.len();
+        for &off in &self.offsets {
+            let offset = off
+                .checked_add(base)
+                .ok_or_else(|| Error::invalid("DCX: page offset exceeds 4 GiB"))?;
+            self.output.write_all(&offset.to_le_bytes())?;
         }
         self.output.write_all(&0u32.to_le_bytes())?;
-        for page in &self.pages {
-            self.output.write_all(page)?;
+        if let Some(pages) = &self.pending {
+            for page in pages {
+                self.output.write_all(page.as_slice())?;
+            }
+        } else {
+            self.output.seek(SeekFrom::Start(self.position))?;
         }
+        self.output.flush()?;
         Ok(())
     }
 }

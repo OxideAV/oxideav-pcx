@@ -112,6 +112,11 @@ pub fn parse_dcx(input: &[u8]) -> Result<DcxImage> {
 /// each PCX page. Used internally by [`crate::decode_all`] but also
 /// exposed for callers that want to demux pages lazily.
 pub fn parse_offset_table(input: &[u8]) -> Result<Vec<usize>> {
+    checked_offsets(input, input.len())
+}
+
+// Container readers only need the prefix and the total file length.
+pub(crate) fn checked_offsets(input: &[u8], file_len: usize) -> Result<Vec<usize>> {
     if input.len() < 4 {
         return Err(Error::invalid("DCX: file shorter than magic (4 bytes)"));
     }
@@ -140,13 +145,14 @@ pub fn parse_offset_table(input: &[u8]) -> Result<Vec<usize>> {
         ]) as usize;
         cursor += 4;
         if off == 0 {
-            // Sentinel reached.
+            if offsets.first().is_some_and(|&first| first < cursor) {
+                return Err(Error::invalid("DCX: first page overlaps offset table"));
+            }
             return Ok(offsets);
         }
-        if off >= input.len() {
+        if off >= file_len {
             return Err(Error::invalid(format!(
-                "DCX: page offset {off} out of file bounds (len {})",
-                input.len()
+                "DCX: page offset {off} out of file bounds (len {file_len})"
             )));
         }
         if offsets.len() >= DCX_MAX_PAGES {
