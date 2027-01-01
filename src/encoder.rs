@@ -586,37 +586,63 @@ fn colormap48(palette: &[u8]) -> Result<[u8; 48]> {
 /// has `≤ 256` distinct colours, else `None`. Palette entry order is the
 /// raster-scan discovery order, so the same input always yields the
 /// same table.
-///
-/// Colour → index resolution goes through a `HashMap` keyed on the
-/// packed 24-bit colour (a linear probe of the palette would be
-/// `O(colours × pixels)`), with a one-entry last-colour cache for the
-/// run-heavy inputs PCX RLE exists for.
 pub(crate) fn first_seen_indexed(rgb: &[u8]) -> Option<(Vec<u8>, Vec<[u8; 3]>)> {
-    use std::collections::HashMap;
-    let n_pixels = rgb.len() / 3;
-    let mut palette: Vec<[u8; 3]> = Vec::with_capacity(256);
-    let mut seen: HashMap<u32, u8> = HashMap::with_capacity(257);
-    let mut indices: Vec<u8> = Vec::with_capacity(n_pixels);
-    let mut last: Option<(u32, u8)> = None;
-    for p in rgb[..n_pixels * 3].as_chunks::<3>().0 {
-        let key = u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]);
+    index_colors(rgb.as_chunks::<3>().0.iter().copied())
+}
+
+/// Grayscale has at most 256 distinct values. Use the sample as the lookup key.
+pub(crate) fn index_gray(gray: &[u8]) -> (Vec<u8>, Vec<[u8; 3]>) {
+    let mut palette = Vec::with_capacity(256);
+    let mut seen = [u16::MAX; 256];
+    let indices = gray
+        .iter()
+        .map(|&g| {
+            let entry = &mut seen[usize::from(g)];
+            if *entry == u16::MAX {
+                *entry = palette.len() as u16;
+                palette.push([g; 3]);
+            }
+            *entry as u8
+        })
+        .collect();
+    (indices, palette)
+}
+
+pub(crate) fn index_colors(
+    colors: impl ExactSizeIterator<Item = [u8; 3]>,
+) -> Option<(Vec<u8>, Vec<[u8; 3]>)> {
+    let mut palette = Vec::with_capacity(256);
+    // At most 256 entries occupy the 1024 slots, so a linear probe always
+    // reaches an empty slot. A run of identical pixels needs no lookup.
+    // Store the full 24-bit colour and its 8-bit palette index together.
+    // The all-ones sentinel cannot match any 24-bit colour.
+    let mut seen = [u64::MAX; 1024];
+    let mut indices = Vec::with_capacity(colors.len().min(4096));
+    let mut last = None;
+    for p in colors {
+        let key = u32::from_be_bytes([0, p[0], p[1], p[2]]);
         if let Some((lk, li)) = last
             && lk == key
         {
             indices.push(li);
             continue;
         }
-        let idx = match seen.get(&key) {
-            Some(&i) => i,
-            None => {
+        let mut slot = (key.wrapping_mul(0x9E37_79B9) >> 22) as usize;
+        let idx = loop {
+            let entry = seen[slot];
+            if entry >> 8 == u64::from(key) {
+                break entry as u8;
+            }
+            if entry == u64::MAX {
                 if palette.len() == 256 {
                     return None;
                 }
                 let i = palette.len() as u8;
-                palette.push([p[0], p[1], p[2]]);
-                seen.insert(key, i);
-                i
+                seen[slot] = (u64::from(key) << 8) | u64::from(i);
+                palette.push(p);
+                break i;
             }
+            slot = (slot + 1) & 1023;
         };
         indices.push(idx);
         last = Some((key, idx));
@@ -710,8 +736,8 @@ impl Source<'_> {
         match self {
             Source::Indexed(idx, pal) => Some((Cow::Borrowed(idx), pal.clone())),
             Source::Gray(g) => {
-                let rgb: Vec<u8> = g.iter().flat_map(|&v| [v, v, v]).collect();
-                first_seen_indexed(&rgb).map(|(i, p)| (Cow::Owned(i), p))
+                let (idx, pal) = index_gray(g);
+                Some((Cow::Owned(idx), pal))
             }
             Source::Rgb(rgb) => first_seen_indexed(rgb).map(|(i, p)| (Cow::Owned(i), p)),
         }

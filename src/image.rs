@@ -824,44 +824,45 @@ impl PcxImage {
     /// caller-assembled image with a short buffer is padded with black
     /// (see [`PcxImage::try_to_rgba8`] to detect that instead).
     pub fn to_rgba8(&self) -> Vec<u8> {
-        self.convert(true)
+        self.convert::<4>()
     }
 
     /// Tightly packed RGB, 3 bytes per pixel, row-major: alpha dropped
     /// (`Rgba` / palette alpha), otherwise as [`PcxImage::to_rgba8`].
     pub fn to_rgb8(&self) -> Vec<u8> {
-        self.convert(false)
+        self.convert::<3>()
     }
 
     /// [`PcxImage::to_rgba8`] reporting a bad plane geometry / missing
     /// palette / out-of-range index instead of substituting black.
     pub fn try_to_rgba8(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        Ok(self.convert(true))
+        Ok(self.convert::<4>())
     }
 
     /// [`PcxImage::to_rgb8`] reporting a bad plane geometry / missing
     /// palette / out-of-range index instead of substituting black.
     pub fn try_to_rgb8(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        Ok(self.convert(false))
+        Ok(self.convert::<3>())
     }
 
-    fn convert(&self, alpha: bool) -> Vec<u8> {
+    fn convert<const N: usize>(&self) -> Vec<u8> {
         let w = self.width as usize;
         let h = self.height as usize;
-        let out_bpp = if alpha { 4 } else { 3 };
-        let mut out = vec![0u8; w * h * out_bpp];
-        if alpha {
-            out.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
-        }
         if w == 0 || h == 0 {
-            return out;
+            return Vec::new();
         }
-        let bpp = self.bytes_per_pixel();
         let stride = self.stride();
         let src = self.data();
-        let row_bytes = w * bpp;
+        let row_bytes = w * self.bytes_per_pixel();
+        if self.bytes_per_pixel() == N
+            && stride == row_bytes
+            && let Some(data) = src.get(..row_bytes * h)
+        {
+            return data.to_vec();
+        }
+        let mut out = vec![0u8; w * h * N];
 
         // Palette lookup table: 256 RGBA cells; entries the palette
         // does not cover are transparent black.
@@ -878,40 +879,41 @@ impl PcxImage {
 
         for y in 0..h {
             let Some(row) = src.get(y * stride..y * stride + row_bytes) else {
+                // Preserve opaque black padding for missing scanlines.
+                if N == 4 {
+                    for p in out[y * w * N..].as_chunks_mut::<N>().0 {
+                        p[3] = 255;
+                    }
+                }
                 break;
             };
-            let dst = &mut out[y * w * out_bpp..(y + 1) * w * out_bpp];
+            let dst = &mut out[y * w * N..(y + 1) * w * N];
+            let pixels = dst.as_chunks_mut::<N>().0;
             match self.format {
                 PixelFormat::Rgba => {
-                    for (s, d) in row
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .zip(dst.chunks_exact_mut(out_bpp))
-                    {
-                        d.copy_from_slice(&s[..out_bpp]);
+                    for (s, d) in row.as_chunks::<4>().0.iter().zip(pixels) {
+                        d.copy_from_slice(&s[..N]);
                     }
                 }
                 PixelFormat::Rgb24 => {
-                    for (s, d) in row
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .zip(dst.chunks_exact_mut(out_bpp))
-                    {
+                    for (s, d) in row.as_chunks::<3>().0.iter().zip(pixels) {
                         d[..3].copy_from_slice(s);
+                        if N == 4 {
+                            d[3] = 255;
+                        }
                     }
                 }
                 PixelFormat::Gray8 => {
-                    for (&g, d) in row.iter().zip(dst.chunks_exact_mut(out_bpp)) {
-                        d[0] = g;
-                        d[1] = g;
-                        d[2] = g;
+                    for (&g, d) in row.iter().zip(pixels) {
+                        d[..3].fill(g);
+                        if N == 4 {
+                            d[3] = 255;
+                        }
                     }
                 }
                 PixelFormat::Pal8 => {
-                    for (&i, d) in row.iter().zip(dst.chunks_exact_mut(out_bpp)) {
-                        d.copy_from_slice(&lut[usize::from(i)][..out_bpp]);
+                    for (&i, d) in row.iter().zip(pixels) {
+                        d.copy_from_slice(&lut[usize::from(i)][..N]);
                     }
                 }
             }
@@ -956,8 +958,28 @@ impl PcxImage {
         if self.format == PixelFormat::Pal8 {
             return Ok(self.clone());
         }
-        let rgb = self.to_rgb8();
-        let (indices, palette) = crate::encoder::first_seen_indexed(&rgb).ok_or_else(|| {
+        let row = self.width as usize * self.bytes_per_pixel();
+        let packed = self.data().get(..row * self.height as usize);
+        let indexed = if self.stride() == row
+            && let Some(bytes) = packed
+        {
+            match self.format {
+                PixelFormat::Gray8 => Some(crate::encoder::index_gray(bytes)),
+                PixelFormat::Rgb24 => crate::encoder::first_seen_indexed(bytes),
+                PixelFormat::Rgba => crate::encoder::index_colors(
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&[r, g, b, _]| [r, g, b]),
+                ),
+                PixelFormat::Pal8 => unreachable!(),
+            }
+        } else {
+            // Respect row padding and substitute black for missing rows.
+            crate::encoder::first_seen_indexed(&self.to_rgb8())
+        };
+        let (indices, palette) = indexed.ok_or_else(|| {
             PcxError::unsupported(
                 "PCX indexed encoder: input has > 256 unique colours \
                  (encode it as 24-bit instead)",
