@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/OxideAV/oxideav-pcx/compare/v0.2.1...v0.2.2) - 2027-01-01
+
+### Added
+
+- seek DCX pages, stream writes and track PCX format changes
+
+### Fixed
+
+- preserve queued PCX packets and page timestamps through flush
+
+### Other
+
+- index native PCX planes directly and specialize packed conversions
+
 ## [0.2.1](https://github.com/OxideAV/oxideav-pcx/compare/v0.2.0...v0.2.1) - 2026-12-27
 
 ### Other
